@@ -40613,7 +40613,28 @@ const jules = connect();
 
 ;// CONCATENATED MODULE: ./src/prompt.ts
 function buildReviewPrompt(args) {
-    const { repoFullName, prNumber, prTitle, prBody, baseBranch, headBranch, diff, diffTruncatedNote, extraInstructions, rulesFromFile, } = args;
+    const { repoFullName, prNumber, prTitle, prBody, baseBranch, headBranch, diff, diffTruncatedNote, extraInstructions, rulesFromFile, inlineFindings, } = args;
+    const findingsFormat = inlineFindings
+        ? `## Findings
+A single fenced code block tagged \`json\` containing ONLY a JSON array of finding objects — \`[]\` if there are none. No prose in this section outside the code block.
+
+Each finding object has exactly these fields:
+- "path": file path exactly as it appears in the diff (no leading ./).
+- "line": integer line number in the NEW version of the file. Must be a line visible in the diff (an added or context line). For issues in purely deleted code, anchor to the closest visible remaining line.
+- "severity": exactly one of "BLOCKING", "WARN", "NIT".
+- "title": one-sentence statement of the issue.
+- "body": why it matters and how to fix it. Markdown allowed.
+
+Example:
+\`\`\`json
+[
+  {"path": "src/db.js", "line": 4, "severity": "BLOCKING", "title": "SQL injection via string-interpolated id.", "body": "The \`id\` parameter is interpolated directly into the query. Use a parameterized query."}
+]
+\`\`\``
+        : `## Findings
+Group by severity heading (### [BLOCKING], ### [WARN], ### [NIT]). For each finding:
+- **\`path/to/file.ext\`, line N** (or line range): one-sentence issue, then why it matters, then how to fix.
+Omit any severity section that has zero findings.`;
     return `You are an expert code reviewer. Review the pull request below with high precision and minimal false positives.
 
 # SECURITY — READ FIRST
@@ -40688,10 +40709,7 @@ One short paragraph stating what the PR does and your overall take.
 ## Strengths
 1-3 bullets on what's well done (if anything genuinely is). Skip this section if nothing notable.
 
-## Findings
-Group by severity heading (### [BLOCKING], ### [WARN], ### [NIT]). For each finding:
-- **\`path/to/file.ext\`, line N** (or line range): one-sentence issue, then why it matters, then how to fix.
-Omit any severity section that has zero findings.
+${findingsFormat}
 
 ## Verdict
 End with EXACTLY one line, nothing after it:
@@ -40702,7 +40720,124 @@ End with EXACTLY one line, nothing after it:
 `;
 }
 
+;// CONCATENATED MODULE: ./src/findings.ts
+function parseVerdict(message) {
+    const match = message.match(/VERDICT:\s*(approve|comment|block)/i);
+    return match ? match[1].toLowerCase() : null;
+}
+function verdictFromFindings(findings) {
+    if (findings.some(f => f.severity === 'BLOCKING'))
+        return 'block';
+    return findings.length ? 'comment' : 'approve';
+}
+// Pulls the JSON findings block out of the review and returns the remaining Markdown
+// as the review summary. Returns null when no block parses cleanly, or when any array
+// entry fails validation — in that case the caller posts the raw message as a single
+// comment so no finding is ever silently dropped.
+function extractInlineFindings(message) {
+    const re = /```json\s*\r?\n([\s\S]*?)```/g;
+    let match = null;
+    for (let m = re.exec(message); m !== null; m = re.exec(message))
+        match = m;
+    if (!match)
+        return null;
+    let raw;
+    try {
+        raw = JSON.parse(match[1]);
+    }
+    catch {
+        return null;
+    }
+    if (!Array.isArray(raw))
+        return null;
+    const findings = [];
+    for (const f of raw) {
+        if (!f || typeof f !== 'object')
+            return null;
+        const path = typeof f.path === 'string' ? f.path.replace(/^\.?\//, '') : '';
+        const line = typeof f.line === 'number' && Number.isInteger(f.line) ? f.line : 0;
+        const severity = typeof f.severity === 'string' ? f.severity.toUpperCase() : '';
+        const title = typeof f.title === 'string' ? f.title.trim() : '';
+        const body = typeof f.body === 'string' ? f.body.trim() : '';
+        if (!path || line < 1)
+            return null;
+        if (severity !== 'BLOCKING' && severity !== 'WARN' && severity !== 'NIT')
+            return null;
+        if (!title && !body)
+            return null;
+        findings.push({ path, line, severity, title: title || body, body });
+    }
+    const summary = (message.slice(0, match.index) + message.slice(match.index + match[0].length))
+        .replace(/^##\s*Findings\s*$/m, '')
+        .replace(/\n{3,}/g, '\n\n')
+        .trim();
+    return { findings, summary };
+}
+// Set of new-file line numbers (added + context lines) per path — the lines GitHub
+// accepts for side: RIGHT review comments.
+function commentableRightLines(diff) {
+    const map = new Map();
+    let current = null;
+    let inHunk = false;
+    let newLine = 0;
+    for (const line of diff.split('\n')) {
+        if (line.startsWith('diff --git ')) {
+            current = null;
+            inHunk = false;
+            continue;
+        }
+        if (line.startsWith('+++ ')) {
+            let p = line.slice(4).trim();
+            if (p.startsWith('"') && p.endsWith('"'))
+                p = p.slice(1, -1);
+            if (p === '/dev/null') {
+                current = null;
+                continue;
+            }
+            p = p.replace(/^b\//, '');
+            current = map.get(p) ?? new Set();
+            map.set(p, current);
+            inHunk = false;
+            continue;
+        }
+        const hunk = line.match(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+        if (hunk) {
+            newLine = parseInt(hunk[1], 10);
+            inHunk = true;
+            continue;
+        }
+        if (!current || !inHunk)
+            continue;
+        if (line.startsWith('+') || line.startsWith(' ')) {
+            current.add(newLine);
+            newLine++;
+        }
+        else if (line === '' || line.startsWith('\\')) {
+            // trailing split artifact / "\ No newline at end of file" — not a content line
+        }
+        else if (!line.startsWith('-')) {
+            inHunk = false;
+        }
+    }
+    return map;
+}
+function renderFindingsMarkdown(findings) {
+    if (!findings.length)
+        return '';
+    let out = '\n\n## Findings';
+    for (const sev of ['BLOCKING', 'WARN', 'NIT']) {
+        const group = findings.filter(f => f.severity === sev);
+        if (!group.length)
+            continue;
+        out += `\n### [${sev}]\n${group
+            .map(f => `- \`${f.path}\`, line ${f.line}: ${f.title}${f.body && f.body !== f.title ? ` ${f.body}` : ''}`)
+            .join('\n')}`;
+    }
+    return out;
+}
+
 ;// CONCATENATED MODULE: ./src/index.ts
+
 
 
 
@@ -40721,6 +40856,7 @@ async function run() {
     const failOn = failOnRaw;
     const skipDrafts = getBooleanInput('skip_drafts');
     const skipForks = getBooleanInput('skip_forks');
+    const inlineComments = getBooleanInput('inline_comments');
     const bypassLabel = getInput('bypass_label');
     const statusContext = getInput('status_context');
     const extraInstructions = getInput('extra_instructions');
@@ -40802,6 +40938,7 @@ async function run() {
             diffTruncatedNote: truncatedNote,
             extraInstructions: extraInstructions || undefined,
             rulesFromFile,
+            inlineFindings: inlineComments,
         });
         const customJules = jules.with({ apiKey });
         info('Creating Jules review session…');
@@ -40823,9 +40960,63 @@ async function run() {
             setFailed(`Jules returned no review message within ${timeoutMinutes} minutes.`);
             return;
         }
-        const verdict = parseVerdict(reviewMessage);
-        const finalBody = `${COMMENT_MARKER}\n## 🤖 Jules Review\n\n${reviewMessage}\n\n---\n_Session: \`${session.id}\`_`;
-        await octokit.rest.issues.updateComment({ owner, repo, comment_id: commentId, body: finalBody });
+        const parsed = inlineComments ? extractInlineFindings(reviewMessage) : null;
+        if (inlineComments && !parsed) {
+            warning('inline_comments is enabled but the review contained no parseable JSON findings block — posting as a single PR comment instead.');
+        }
+        const verdict = parseVerdict(reviewMessage) ??
+            (parsed ? verdictFromFindings(parsed.findings)
+                : (/\[BLOCKING\]/.test(reviewMessage) ? 'block' : 'comment'));
+        let postedInline = false;
+        if (parsed) {
+            // Inline comments must anchor to (path, line) pairs present in the diff or GitHub
+            // rejects the entire review with a 422 — validate every finding up front.
+            const anchors = commentableRightLines(diff);
+            const anchored = [];
+            const unanchored = [];
+            for (const f of parsed.findings) {
+                (anchors.get(f.path)?.has(f.line) ? anchored : unanchored).push(f);
+            }
+            let reviewBody = `${COMMENT_MARKER}\n## 🤖 Jules Review\n\n${parsed.summary}`;
+            if (unanchored.length) {
+                reviewBody += `\n\n### Findings on lines outside the diff\n${unanchored
+                    .map(f => `- **[${f.severity}]** \`${f.path}\`, line ${f.line}: ${f.title}\n  ${f.body}`)
+                    .join('\n')}`;
+            }
+            reviewBody += `\n\n---\n_Session: \`${session.id}\`_`;
+            try {
+                await octokit.rest.pulls.createReview({
+                    owner, repo, pull_number: prNumber,
+                    commit_id: headSha,
+                    event: 'COMMENT',
+                    body: reviewBody,
+                    comments: anchored.map(f => ({
+                        path: f.path,
+                        line: f.line,
+                        side: 'RIGHT',
+                        body: `**[${f.severity}]** ${f.title}\n\n${f.body}`,
+                    })),
+                });
+                postedInline = true;
+                info(`Posted review with ${anchored.length} inline comment(s)` +
+                    (unanchored.length ? ` and ${unanchored.length} finding(s) listed in the body (lines not in diff).` : '.'));
+                const placeholderId = commentId;
+                commentId = undefined;
+                await octokit.rest.issues.deleteComment({ owner, repo, comment_id: placeholderId })
+                    .catch(() => { commentId = placeholderId; });
+            }
+            catch (err) {
+                const msg = err instanceof Error ? err.message : String(err);
+                warning(`createReview failed — falling back to a single PR comment. (${msg})`);
+            }
+        }
+        if (!postedInline && commentId !== undefined) {
+            const content = parsed
+                ? `${parsed.summary}${renderFindingsMarkdown(parsed.findings)}`
+                : reviewMessage;
+            const finalBody = `${COMMENT_MARKER}\n## 🤖 Jules Review\n\n${content}\n\n---\n_Session: \`${session.id}\`_`;
+            await octokit.rest.issues.updateComment({ owner, repo, comment_id: commentId, body: finalBody });
+        }
         const { state, description } = statusFromVerdict(verdict, failOn);
         await setStatus(octokit, owner, repo, headSha, statusContext, state, description);
         info(`Verdict: ${verdict}. Status check: ${state}.`);
@@ -40972,14 +41163,6 @@ function truncateDiff(diff, maxChars) {
 }
 function truncate(s, max) {
     return s.length <= max ? s : s.slice(0, max - 1) + '…';
-}
-function parseVerdict(message) {
-    const match = message.match(/VERDICT:\s*(approve|comment|block)/i);
-    if (match)
-        return match[1].toLowerCase();
-    if (/\[BLOCKING\]/.test(message))
-        return 'block';
-    return 'comment';
 }
 function statusFromVerdict(verdict, failOn) {
     if (failOn === 'never') {

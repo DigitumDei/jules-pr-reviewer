@@ -2,9 +2,13 @@ import * as core from '@actions/core';
 import * as github from '@actions/github';
 import { jules } from '@google/jules-sdk';
 import { buildReviewPrompt } from './prompt.js';
+import {
+  type InlineFinding, type Verdict,
+  parseVerdict, verdictFromFindings, extractInlineFindings,
+  commentableRightLines, renderFindingsMarkdown,
+} from './findings.js';
 
 type FailOn = 'never' | 'blocking' | 'any';
-type Verdict = 'approve' | 'comment' | 'block';
 
 const COMMENT_MARKER = '<!-- jules-pr-reviewer -->';
 const VALID_FAIL_ON: FailOn[] = ['never', 'blocking', 'any'];
@@ -22,6 +26,7 @@ async function run(): Promise<void> {
   const failOn = failOnRaw as FailOn;
   const skipDrafts = core.getBooleanInput('skip_drafts');
   const skipForks = core.getBooleanInput('skip_forks');
+  const inlineComments = core.getBooleanInput('inline_comments');
   const bypassLabel = core.getInput('bypass_label');
   const statusContext = core.getInput('status_context');
   const extraInstructions = core.getInput('extra_instructions');
@@ -111,6 +116,7 @@ async function run(): Promise<void> {
       diffTruncatedNote: truncatedNote,
       extraInstructions: extraInstructions || undefined,
       rulesFromFile,
+      inlineFindings: inlineComments,
     });
 
     const customJules = jules.with({ apiKey });
@@ -141,11 +147,70 @@ async function run(): Promise<void> {
       return;
     }
 
-    const verdict = parseVerdict(reviewMessage);
+    const parsed = inlineComments ? extractInlineFindings(reviewMessage) : null;
+    if (inlineComments && !parsed) {
+      core.warning('inline_comments is enabled but the review contained no parseable JSON findings block — posting as a single PR comment instead.');
+    }
 
-    const finalBody =
-      `${COMMENT_MARKER}\n## 🤖 Jules Review\n\n${reviewMessage}\n\n---\n_Session: \`${session.id}\`_`;
-    await octokit.rest.issues.updateComment({ owner, repo, comment_id: commentId, body: finalBody });
+    const verdict =
+      parseVerdict(reviewMessage) ??
+      (parsed ? verdictFromFindings(parsed.findings)
+              : (/\[BLOCKING\]/.test(reviewMessage) ? 'block' : 'comment'));
+
+    let postedInline = false;
+    if (parsed) {
+      // Inline comments must anchor to (path, line) pairs present in the diff or GitHub
+      // rejects the entire review with a 422 — validate every finding up front.
+      const anchors = commentableRightLines(diff);
+      const anchored: InlineFinding[] = [];
+      const unanchored: InlineFinding[] = [];
+      for (const f of parsed.findings) {
+        (anchors.get(f.path)?.has(f.line) ? anchored : unanchored).push(f);
+      }
+
+      let reviewBody = `${COMMENT_MARKER}\n## 🤖 Jules Review\n\n${parsed.summary}`;
+      if (unanchored.length) {
+        reviewBody += `\n\n### Findings on lines outside the diff\n${unanchored
+          .map(f => `- **[${f.severity}]** \`${f.path}\`, line ${f.line}: ${f.title}\n  ${f.body}`)
+          .join('\n')}`;
+      }
+      reviewBody += `\n\n---\n_Session: \`${session.id}\`_`;
+
+      try {
+        await octokit.rest.pulls.createReview({
+          owner, repo, pull_number: prNumber,
+          commit_id: headSha,
+          event: 'COMMENT',
+          body: reviewBody,
+          comments: anchored.map(f => ({
+            path: f.path,
+            line: f.line,
+            side: 'RIGHT' as const,
+            body: `**[${f.severity}]** ${f.title}\n\n${f.body}`,
+          })),
+        });
+        postedInline = true;
+        core.info(`Posted review with ${anchored.length} inline comment(s)` +
+          (unanchored.length ? ` and ${unanchored.length} finding(s) listed in the body (lines not in diff).` : '.'));
+
+        const placeholderId = commentId;
+        commentId = undefined;
+        await octokit.rest.issues.deleteComment({ owner, repo, comment_id: placeholderId })
+          .catch(() => { commentId = placeholderId; });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        core.warning(`createReview failed — falling back to a single PR comment. (${msg})`);
+      }
+    }
+
+    if (!postedInline && commentId !== undefined) {
+      const content = parsed
+        ? `${parsed.summary}${renderFindingsMarkdown(parsed.findings)}`
+        : reviewMessage;
+      const finalBody =
+        `${COMMENT_MARKER}\n## 🤖 Jules Review\n\n${content}\n\n---\n_Session: \`${session.id}\`_`;
+      await octokit.rest.issues.updateComment({ owner, repo, comment_id: commentId, body: finalBody });
+    }
 
     const { state, description } = statusFromVerdict(verdict, failOn);
     await setStatus(octokit, owner, repo, headSha, statusContext, state, description);
@@ -317,13 +382,6 @@ function truncateDiff(diff: string, maxChars: number): { text: string; truncated
 
 function truncate(s: string, max: number): string {
   return s.length <= max ? s : s.slice(0, max - 1) + '…';
-}
-
-function parseVerdict(message: string): Verdict {
-  const match = message.match(/VERDICT:\s*(approve|comment|block)/i);
-  if (match) return match[1].toLowerCase() as Verdict;
-  if (/\[BLOCKING\]/.test(message)) return 'block';
-  return 'comment';
 }
 
 function statusFromVerdict(

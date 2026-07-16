@@ -9,13 +9,37 @@ export interface PromptArgs {
   diffTruncatedNote?: string;
   extraInstructions?: string;
   rulesFromFile?: string;
+  /** When true, findings must be emitted as a machine-readable JSON block for inline review comments. */
+  inlineFindings?: boolean;
 }
 
 export function buildReviewPrompt(args: PromptArgs): string {
   const {
     repoFullName, prNumber, prTitle, prBody, baseBranch, headBranch, diff,
-    diffTruncatedNote, extraInstructions, rulesFromFile,
+    diffTruncatedNote, extraInstructions, rulesFromFile, inlineFindings,
   } = args;
+
+  const findingsFormat = inlineFindings
+    ? `## Findings
+A single fenced code block tagged \`json\` containing ONLY a JSON array of finding objects — \`[]\` if there are none. No prose in this section outside the code block.
+
+Each finding object has exactly these fields:
+- "path": file path exactly as it appears in the diff (no leading ./).
+- "line": integer line number in the NEW version of the file. Must be a line visible in the diff (an added or context line). For issues in purely deleted code, anchor to the closest visible remaining line.
+- "severity": exactly one of "BLOCKING", "WARN", "NIT".
+- "title": one-sentence statement of the issue.
+- "body": why it matters and how to fix it. Markdown allowed.
+
+Example:
+\`\`\`json
+[
+  {"path": "src/db.js", "line": 4, "severity": "BLOCKING", "title": "SQL injection via string-interpolated id.", "body": "The \`id\` parameter is interpolated directly into the query. Use a parameterized query."}
+]
+\`\`\``
+    : `## Findings
+Group by severity heading (### [BLOCKING], ### [WARN], ### [NIT]). For each finding:
+- **\`path/to/file.ext\`, line N** (or line range): one-sentence issue, then why it matters, then how to fix.
+Omit any severity section that has zero findings.`;
 
   return `You are an expert code reviewer. Review the pull request below with high precision and minimal false positives.
 
@@ -91,10 +115,7 @@ One short paragraph stating what the PR does and your overall take.
 ## Strengths
 1-3 bullets on what's well done (if anything genuinely is). Skip this section if nothing notable.
 
-## Findings
-Group by severity heading (### [BLOCKING], ### [WARN], ### [NIT]). For each finding:
-- **\`path/to/file.ext\`, line N** (or line range): one-sentence issue, then why it matters, then how to fix.
-Omit any severity section that has zero findings.
+${findingsFormat}
 
 ## Verdict
 End with EXACTLY one line, nothing after it:

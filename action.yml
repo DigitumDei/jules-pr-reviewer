@@ -29,6 +29,10 @@ inputs:
     description: 'Label that, when applied to a PR, skips the review entirely.'
     required: false
     default: 'jules-override'
+  inline_comments:
+    description: 'Post findings as inline review comments anchored to the changed lines (true), or as a single PR comment (false). Falls back to a single comment automatically if the review cannot be parsed or posted inline.'
+    required: false
+    default: 'true'
   status_context:
     description: 'Commit status context name.'
     required: false

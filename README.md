@@ -1,13 +1,21 @@
 # Jules PR Reviewer
 
-A GitHub Action that uses [Google Jules](https://jules.google) (Gemini-powered cloud coding agent) to review pull requests and post the review as a PR comment. Optionally gates merges via a commit status check.
+A GitHub Action that uses [Google Jules](https://jules.google) (Gemini-powered cloud coding agent) to review pull requests and post the review as inline review comments on the changed lines. Optionally gates merges via a commit status check.
 
 - Works on any language / framework — Jules is general-purpose.
 - Low noise by default: aggressive false-positive filter baked into the prompt.
 - Extensible: layer your own rules from the workflow or from a file in the repo.
-- Per-PR comment with severity-tagged findings + a merge gate.
+- Severity-tagged findings as inline review comments anchored to the diff (or a single PR comment with `inline_comments: false`) + a merge gate.
 
 ## What a review looks like
+
+Each finding lands as an inline review comment on the offending line, e.g.:
+
+> **[BLOCKING]** SQL injection — the id parameter is interpolated into the query.
+>
+> Use parameterized queries.
+
+plus a review summary comment with the overall take and verdict. Findings that reference lines outside the diff are listed in the summary instead of dropped. With `inline_comments: false`, everything is posted as one comment in this format:
 
 ```
 ## Summary
@@ -138,6 +146,7 @@ The workflow's `extra_instructions` is appended after the rules file content. Us
 | `skip_drafts` | `true` | Skip review on draft PRs. |
 | `skip_forks` | `true` | Skip PRs from forks (diff can contain prompt-injection payloads). |
 | `bypass_label` | `jules-override` | If the PR has this label, skip the review. |
+| `inline_comments` | `true` | Post findings as inline review comments on the changed lines. Set `false` for a single PR comment. Falls back to a single comment automatically if the structured review can't be parsed or posted. |
 | `status_context` | `jules/review` | Commit status context name. |
 | `extra_instructions` | `''` | Markdown appended to the prompt. |
 | `rules_file` | `.github/jules-review-rules.md` | Path in repo to load as extra rules. Set empty to disable. |
