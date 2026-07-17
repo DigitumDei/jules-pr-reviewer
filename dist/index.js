@@ -40845,9 +40845,6 @@ function renderFindingsMarkdown(findings) {
 const COMMENT_MARKER = '<!-- jules-pr-reviewer -->';
 const VALID_FAIL_ON = ['never', 'blocking', 'any'];
 async function run() {
-    const apiKey = getInput('jules_api_key', { required: true });
-    core_setSecret(apiKey);
-    const token = getInput('github_token', { required: true });
     const failOnRaw = getInput('fail_on');
     if (!VALID_FAIL_ON.includes(failOnRaw)) {
         setFailed(`Invalid fail_on: "${failOnRaw}". Must be one of: ${VALID_FAIL_ON.join(', ')}.`);
@@ -40885,7 +40882,6 @@ async function run() {
     const isDraft = !!pr.draft;
     const isFork = pr.head.repo?.full_name !== `${owner}/${repo}`;
     const labels = (pr.labels || []).map((l) => l.name);
-    const octokit = getOctokit(token);
     if (isDraft && skipDrafts) {
         info('Skipping draft PR.');
         return;
@@ -40898,6 +40894,12 @@ async function run() {
         info(`Bypass label "${bypassLabel}" present — skipping review.`);
         return;
     }
+    // Read the secrets only after the skip checks: fork PRs don't receive repo secrets,
+    // so requiring jules_api_key earlier would fail the job instead of skipping it.
+    const apiKey = getInput('jules_api_key', { required: true });
+    core_setSecret(apiKey);
+    const token = getInput('github_token', { required: true });
+    const octokit = getOctokit(token);
     let commentId;
     try {
         try {
