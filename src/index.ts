@@ -448,11 +448,16 @@ async function waitUntilSessionReady(session: { id: string; info: () => Promise<
 }
 
 function globToRegExp(glob: string): RegExp {
-  // '**' crosses directory separators; a lone '*' does not.
+  // Gitignore-style: '**/' matches zero or more directories (so '**/*.map'
+  // also matches a root-level 'foo.map'), '**' crosses separators, '*' does not.
+  // '**/' is swapped to NUL before the star passes and restored last, after the
+  // '?' pass, since its replacement contains both '?' and '*'.
   const escaped = glob
     .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+    .replace(/\*\*\//g, '\u0000')
     .replace(/\*+/g, m => (m.length > 1 ? '.*' : '[^/]*'))
-    .replace(/\?/g, '[^/]');
+    .replace(/\?/g, '[^/]')
+    .replace(/\u0000/g, '(?:.*/)?');
   return new RegExp(`^${escaped}$`);
 }
 
