@@ -450,10 +450,10 @@ async function waitUntilSessionReady(session: { id: string; info: () => Promise<
 function globToRegExp(glob: string): RegExp {
   // '**' crosses directory separators; a lone '*' does not.
   const escaped = glob
-    .replace(/[.+^$e{}()|[\]\\]/g, '\\$e&')
+    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
     .replace(/\*+/g, m => (m.length > 1 ? '.*' : '[^/]*'))
     .replace(/\?/g, '[^/]');
-  return new RegExp(`^$e{escaped}$e`);
+  return new RegExp(`^${escaped}$`);
 }
 
 function excludeFromDiff(diff: string, globs: string[]): { text: string; note?: string } {
@@ -463,7 +463,8 @@ function excludeFromDiff(diff: string, globs: string[]): { text: string; note?: 
   const kept: string[] = [];
   const excluded: string[] = [];
   for (const section of sections) {
-    const m = section.match(/^diff --git a\/(.+?) b\/(.+)$/m);
+    // Paths containing spaces are quoted by git: diff --git "a/x y" "b/x y"
+    const m = section.match(/^diff --git "?a\/(.+?)"? "?b\/(.+?)"?$/m);
     const path = m?.[2]?.trim();
     if (path && regexes.some(r => r.test(path))) {
       excluded.push(path);
