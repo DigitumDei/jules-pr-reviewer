@@ -25,6 +25,10 @@ inputs:
     description: 'Skip review on PRs from forks (prompt-injection risk).'
     required: false
     default: 'true'
+  skip_dependabot:
+    description: 'Skip review on Dependabot PRs. Dependabot-triggered runs do not receive repository secrets, so the review cannot run on them anyway; skipping avoids a spurious job failure.'
+    required: false
+    default: 'true'
   bypass_label:
     description: 'Label that, when applied to a PR, skips the review entirely.'
     required: false

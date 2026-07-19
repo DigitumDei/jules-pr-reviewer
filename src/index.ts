@@ -22,6 +22,7 @@ async function run(): Promise<void> {
   const failOn = failOnRaw as FailOn;
   const skipDrafts = core.getBooleanInput('skip_drafts');
   const skipForks = core.getBooleanInput('skip_forks');
+  const skipDependabot = core.getBooleanInput('skip_dependabot');
   const inlineComments = core.getBooleanInput('inline_comments');
   const bypassLabel = core.getInput('bypass_label');
   const statusContext = core.getInput('status_context');
@@ -59,6 +60,13 @@ async function run(): Promise<void> {
 
   if (isDraft && skipDrafts) { core.info('Skipping draft PR.'); return; }
   if (isFork && skipForks) { core.info('Skipping fork PR (skip_forks=true).'); return; }
+  // Dependabot-triggered runs get the Dependabot secrets store, not repository
+  // secrets, so jules_api_key would read as empty and fail the required-input
+  // check below. Skip before touching secrets.
+  if (skipDependabot && pr.user?.login === 'dependabot[bot]') {
+    core.info('Skipping Dependabot PR (skip_dependabot=true).');
+    return;
+  }
   if (labels.includes(bypassLabel)) {
     core.info(`Bypass label "${bypassLabel}" present — skipping review.`);
     return;
@@ -318,14 +326,59 @@ function wrapPermissionError(err: unknown, needed: string, op: string): Error {
   return err instanceof Error ? err : new Error(msg);
 }
 
+// Sent when the session goes into awaitingUserFeedback: the reviewer asked a
+// clarifying question that no human will ever see, so answer it generically.
+const UNSTICK_MESSAGE =
+  'This is an automated CI pipeline — no human will ever answer you. Do not ask questions or wait for input. ' +
+  'Make the most reasonable assumption, note it briefly in the review, and post the complete review in the required output format now.';
+
 async function pollForReview(
-  session: { id: string; hydrate: () => Promise<number>; history: () => AsyncIterable<any> },
+  session: {
+    id: string;
+    hydrate: () => Promise<number>;
+    history: () => AsyncIterable<any>;
+    info: () => Promise<unknown>;
+    send: (prompt: string) => Promise<void>;
+  },
   timeoutMs: number,
 ): Promise<string> {
   const deadline = Date.now() + timeoutMs;
+  const maxNudges = 2;
+  let nudges = 0;
   let attempt = 0;
   while (Date.now() < deadline) {
     attempt++;
+
+    // Check the session state before reading history: a session stuck in
+    // awaitingUserFeedback will never produce a review on its own, and the
+    // last agentMessaged activity is its question — not a review we should post.
+    let state: string | undefined;
+    try {
+      state = (await session.info() as { state?: string })?.state;
+    } catch { /* best-effort — fall through to history polling */ }
+
+    if (state === 'awaitingUserFeedback') {
+      if (nudges >= maxNudges) {
+        throw new Error(
+          `Jules asked for user input and did not resume after ${maxNudges} automated replies. ` +
+          `See https://jules.google.com/session/${session.id} for what it asked.`,
+        );
+      }
+      nudges++;
+      core.warning(`Session is awaiting user feedback — sending automated reply (${nudges}/${maxNudges}).`);
+      try {
+        await session.send(UNSTICK_MESSAGE);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (isAuthError(msg)) {
+          throw new Error(`Jules API rejected request (${msg}). Check JULES_API_KEY is valid.`);
+        }
+        core.info(`send() failed (will retry next poll): ${msg}`);
+      }
+      await new Promise(r => setTimeout(r, 20_000));
+      continue;
+    }
+
     try {
       await session.hydrate();
       let last = '';
