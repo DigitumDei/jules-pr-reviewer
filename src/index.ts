@@ -382,7 +382,6 @@ async function pollForReview(
           `See https://jules.google.com/session/${session.id} for what it asked.`,
         );
       }
-      nudges++;
       try {
         await session.hydrate();
         let count = 0;
@@ -391,9 +390,12 @@ async function pollForReview(
         }
         staleMessages = Math.max(staleMessages, count);
       } catch { /* keep the previous floor if history is unavailable */ }
-      core.warning(`Session is awaiting user feedback — sending automated reply (${nudges}/${maxNudges}).`);
+      core.warning(`Session is awaiting user feedback — sending automated reply (${nudges + 1}/${maxNudges}).`);
       try {
         await session.send(UNSTICK_MESSAGE);
+        // Only a delivered nudge consumes budget — a transient send() failure
+        // must not burn an attempt, or two API flakes fail the job unnudged.
+        nudges++;
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         if (isAuthError(msg)) {
