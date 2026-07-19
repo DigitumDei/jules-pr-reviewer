@@ -22,10 +22,13 @@ async function run(): Promise<void> {
   const failOn = failOnRaw as FailOn;
   const skipDrafts = core.getBooleanInput('skip_drafts');
   const skipForks = core.getBooleanInput('skip_forks');
+  const skipDependabot = core.getBooleanInput('skip_dependabot');
   const inlineComments = core.getBooleanInput('inline_comments');
   const bypassLabel = core.getInput('bypass_label');
   const statusContext = core.getInput('status_context');
   const extraInstructions = core.getInput('extra_instructions');
+  const excludeGlobs = (core.getInput('exclude_paths') || '')
+    .split(',').map(s => s.trim()).filter(Boolean);
   const rulesFilePath = core.getInput('rules_file');
   const timeoutMinutesRaw = core.getInput('timeout_minutes') || '30';
   const timeoutMinutes = Math.max(1, parseInt(timeoutMinutesRaw, 10) || 30);
@@ -59,6 +62,13 @@ async function run(): Promise<void> {
 
   if (isDraft && skipDrafts) { core.info('Skipping draft PR.'); return; }
   if (isFork && skipForks) { core.info('Skipping fork PR (skip_forks=true).'); return; }
+  // Dependabot-triggered runs get the Dependabot secrets store, not repository
+  // secrets, so jules_api_key would read as empty and fail the required-input
+  // check below. Skip before touching secrets.
+  if (skipDependabot && pr.user?.login === 'dependabot[bot]') {
+    core.info('Skipping Dependabot PR (skip_dependabot=true).');
+    return;
+  }
   if (labels.includes(bypassLabel)) {
     core.info(`Bypass label "${bypassLabel}" present — skipping review.`);
     return;
@@ -105,7 +115,12 @@ async function run(): Promise<void> {
       rulesFromFile = await loadRulesFromBase(octokit, owner, repo, rulesFilePath, baseSha);
     }
 
-    const { text: diffText, truncatedNote } = truncateDiff(diff, 80_000);
+    // Drop generated-file diffs BEFORE truncating: a large compiled bundle
+    // (e.g. dist/) sorts early in the diff and can consume the entire 80k
+    // budget, leaving the reviewer blind to the actual source changes.
+    const { text: prunedDiff, note: excludedNote } = excludeFromDiff(diff, excludeGlobs);
+    const { text: diffText, truncatedNote } = truncateDiff(prunedDiff, 80_000);
+    const diffNote = [excludedNote, truncatedNote].filter(Boolean).join(' ') || undefined;
 
     const prompt = buildReviewPrompt({
       repoFullName: `${owner}/${repo}`,
@@ -115,7 +130,10 @@ async function run(): Promise<void> {
       baseBranch: pr.base.ref,
       headBranch: pr.head.ref,
       diff: diffText,
-      diffTruncatedNote: truncatedNote,
+      diffTruncatedNote: diffNote,
+      baseSha,
+      headSha,
+      checkedOutHead: !isFork,
       extraInstructions: extraInstructions || undefined,
       rulesFromFile,
       inlineFindings: inlineComments,
@@ -126,7 +144,10 @@ async function run(): Promise<void> {
     core.info('Creating Jules review session…');
     const session = await customJules.session({
       prompt,
-      source: { github: `${owner}/${repo}`, baseBranch: pr.base.ref },
+      // Check out the PR head so the VM actually contains the code under
+      // review ("read the surrounding code" is otherwise pre-change source).
+      // Fork branches don't exist in the base repo — fall back to base there.
+      source: { github: `${owner}/${repo}`, baseBranch: isFork ? pr.base.ref : pr.head.ref },
       requireApproval: false,
       autoPr: false,
     });
@@ -318,25 +339,96 @@ function wrapPermissionError(err: unknown, needed: string, op: string): Error {
   return err instanceof Error ? err : new Error(msg);
 }
 
+// Sent when the session goes into awaitingUserFeedback: the reviewer asked a
+// clarifying question that no human will ever see, so answer it generically.
+const UNSTICK_MESSAGE =
+  'This is an automated CI pipeline — no human will ever answer you. Do not ask questions or wait for input. ' +
+  'Make the most reasonable assumption, note it briefly in the review, and post the complete review in the required output format now.';
+
 async function pollForReview(
-  session: { id: string; hydrate: () => Promise<number>; history: () => AsyncIterable<any> },
+  session: {
+    id: string;
+    hydrate: () => Promise<number>;
+    history: () => AsyncIterable<any>;
+    info: () => Promise<unknown>;
+    send: (prompt: string) => Promise<void>;
+  },
   timeoutMs: number,
 ): Promise<string> {
   const deadline = Date.now() + timeoutMs;
+  const maxNudges = 2;
+  let nudges = 0;
+  // Number of agentMessaged activities that existed when we last nudged. The
+  // latest of those is the agent's *question*, not a review — after a nudge the
+  // state returns to inProgress, so without this floor the next poll would
+  // return the stale question as the completed review.
+  let staleMessages = 0;
   let attempt = 0;
   while (Date.now() < deadline) {
     attempt++;
+
+    // Check the session state before reading history: a session stuck in
+    // awaitingUserFeedback will never produce a review on its own, and the
+    // last agentMessaged activity is its question — not a review we should post.
+    let state: string | undefined;
+    try {
+      state = (await session.info() as { state?: string })?.state;
+    } catch { /* best-effort — fall through to history polling */ }
+
+    if (state === 'awaitingUserFeedback') {
+      if (nudges >= maxNudges) {
+        throw new Error(
+          `Jules asked for user input and did not resume after ${maxNudges} automated replies. ` +
+          `See https://jules.google.com/session/${session.id} for what it asked.`,
+        );
+      }
+      try {
+        await session.hydrate();
+        let count = 0;
+        for await (const a of session.history()) {
+          if (a.type === 'agentMessaged') count++;
+        }
+        staleMessages = Math.max(staleMessages, count);
+      } catch { /* keep the previous floor if history is unavailable */ }
+      core.warning(`Session is awaiting user feedback — sending automated reply (${nudges + 1}/${maxNudges}).`);
+      try {
+        await session.send(UNSTICK_MESSAGE);
+        // Only a delivered nudge consumes budget — a transient send() failure
+        // must not burn an attempt, or two API flakes fail the job unnudged.
+        nudges++;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (isAuthError(msg)) {
+          throw new Error(`Jules API rejected request (${msg}). Check JULES_API_KEY is valid.`);
+        }
+        core.info(`send() failed (will retry next poll): ${msg}`);
+      }
+      await new Promise(r => setTimeout(r, 20_000));
+      continue;
+    }
+
     try {
       await session.hydrate();
+      let count = 0;
       let last = '';
       for await (const a of session.history()) {
-        if (a.type === 'agentMessaged') last = a.message;
+        if (a.type === 'agentMessaged') { count++; last = a.message; }
       }
-      if (last) {
-        core.info(`Got agentMessaged on attempt ${attempt}.`);
-        return last;
+      // Accept a message as the review only when it can't be a pending
+      // question: it must be new (past the nudge floor), the session must not
+      // be awaiting feedback, and it must either end with the mandated
+      // VERDICT line or the session must be completed. This also covers
+      // info() failing transiently (state undefined) right after a question
+      // was asked — a question has no VERDICT line, so it is never returned.
+      if (last && count > staleMessages && state !== 'awaitingUserFeedback') {
+        if (/VERDICT:/.test(last) || state === 'completed') {
+          core.info(`Got agentMessaged on attempt ${attempt}.`);
+          return last;
+        }
+        core.info(`agentMessaged present but not final yet (attempt ${attempt}, state=${state ?? 'unknown'})…`);
+      } else {
+        core.info(`No new agentMessaged yet (attempt ${attempt}, ${count} stale)…`);
       }
-      core.info(`No agentMessaged yet (attempt ${attempt})…`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (isAuthError(msg)) {
@@ -371,6 +463,46 @@ async function waitUntilSessionReady(session: { id: string; info: () => Promise<
     }
   }
   throw new Error('Session did not become ready within timeout.');
+}
+
+function globToRegExp(glob: string): RegExp {
+  // Gitignore-style: '**/' matches zero or more directories (so '**/*.map'
+  // also matches a root-level 'foo.map'), '**' crosses separators, '*' does not.
+  // '**/' is swapped to NUL before the star passes and restored last, after the
+  // '?' pass, since its replacement contains both '?' and '*'.
+  const escaped = glob
+    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+    .replace(/\*\*\//g, '\u0000')
+    .replace(/\*+/g, m => (m.length > 1 ? '.*' : '[^/]*'))
+    .replace(/\?/g, '[^/]')
+    .replace(/\u0000/g, '(?:.*/)?');
+  return new RegExp(`^${escaped}$`);
+}
+
+function excludeFromDiff(diff: string, globs: string[]): { text: string; note?: string } {
+  if (!globs.length) return { text: diff };
+  const regexes = globs.map(globToRegExp);
+  const sections = diff.split(/^(?=diff --git )/m);
+  const kept: string[] = [];
+  const excluded: string[] = [];
+  for (const section of sections) {
+    // Paths containing spaces are quoted by git: diff --git "a/x y" "b/x y"
+    const m = section.match(/^diff --git "?a\/(.+?)"? "?b\/(.+?)"?$/m);
+    const path = m?.[2]?.trim();
+    if (path && regexes.some(r => r.test(path))) {
+      excluded.push(path);
+    } else {
+      kept.push(section);
+    }
+  }
+  if (!excluded.length) return { text: diff };
+  core.info(`Excluded ${excluded.length} generated file(s) from review diff: ${excluded.join(', ')}`);
+  return {
+    text: kept.join(''),
+    note:
+      `Diffs for ${excluded.length} generated/excluded file(s) were omitted from the diff below (exclude_paths): ` +
+      `${excluded.join(', ')}. These files ARE part of the PR — do NOT flag them as missing or unchanged.`,
+  };
 }
 
 function truncateDiff(diff: string, maxChars: number): { text: string; truncatedNote?: string } {
