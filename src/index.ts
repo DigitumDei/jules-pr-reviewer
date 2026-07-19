@@ -412,11 +412,21 @@ async function pollForReview(
       for await (const a of session.history()) {
         if (a.type === 'agentMessaged') { count++; last = a.message; }
       }
-      if (last && count > staleMessages) {
-        core.info(`Got agentMessaged on attempt ${attempt}.`);
-        return last;
+      // Accept a message as the review only when it can't be a pending
+      // question: it must be new (past the nudge floor), the session must not
+      // be awaiting feedback, and it must either end with the mandated
+      // VERDICT line or the session must be completed. This also covers
+      // info() failing transiently (state undefined) right after a question
+      // was asked — a question has no VERDICT line, so it is never returned.
+      if (last && count > staleMessages && state !== 'awaitingUserFeedback') {
+        if (/VERDICT:/.test(last) || state === 'completed') {
+          core.info(`Got agentMessaged on attempt ${attempt}.`);
+          return last;
+        }
+        core.info(`agentMessaged present but not final yet (attempt ${attempt}, state=${state ?? 'unknown'})…`);
+      } else {
+        core.info(`No new agentMessaged yet (attempt ${attempt}, ${count} stale)…`);
       }
-      core.info(`No new agentMessaged yet (attempt ${attempt}, ${count} stale)…`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (isAuthError(msg)) {
