@@ -45,6 +45,10 @@ inputs:
     description: 'Free-form Markdown appended to the review prompt. Use to add project-specific rules, frameworks, or focus areas directly from the workflow.'
     required: false
     default: ''
+  exclude_paths:
+    description: 'Comma-separated globs of files whose diffs are omitted from the review prompt (generated/vendored content). They still count toward the PR; the prompt notes their names so the reviewer does not flag them as missing. Set to empty string to disable.'
+    required: false
+    default: 'dist/**,**/*.map,**/*.min.js,**/*.min.css,package-lock.json,yarn.lock,pnpm-lock.yaml,Cargo.lock'
   rules_file:
     description: 'Path (in the repo) to a Markdown file whose contents are injected into the prompt. Default .github/jules-review-rules.md if it exists. Set to empty string to disable.'
     required: false

@@ -40869,6 +40869,8 @@ async function run() {
     const bypassLabel = getInput('bypass_label');
     const statusContext = getInput('status_context');
     const extraInstructions = getInput('extra_instructions');
+    const excludeGlobs = (getInput('exclude_paths') || '')
+        .split(',').map(s => s.trim()).filter(Boolean);
     const rulesFilePath = getInput('rules_file');
     const timeoutMinutesRaw = getInput('timeout_minutes') || '30';
     const timeoutMinutes = Math.max(1, parseInt(timeoutMinutesRaw, 10) || 30);
@@ -40947,7 +40949,12 @@ async function run() {
         if (rulesFilePath) {
             rulesFromFile = await loadRulesFromBase(octokit, owner, repo, rulesFilePath, baseSha);
         }
-        const { text: diffText, truncatedNote } = truncateDiff(diff, 80_000);
+        // Drop generated-file diffs BEFORE truncating: a large compiled bundle
+        // (e.g. dist/) sorts early in the diff and can consume the entire 80k
+        // budget, leaving the reviewer blind to the actual source changes.
+        const { text: prunedDiff, note: excludedNote } = excludeFromDiff(diff, excludeGlobs);
+        const { text: diffText, truncatedNote } = truncateDiff(prunedDiff, 80_000);
+        const diffNote = [excludedNote, truncatedNote].filter(Boolean).join(' ') || undefined;
         const prompt = buildReviewPrompt({
             repoFullName: `${owner}/${repo}`,
             prNumber,
@@ -40956,7 +40963,7 @@ async function run() {
             baseBranch: pr.base.ref,
             headBranch: pr.head.ref,
             diff: diffText,
-            diffTruncatedNote: truncatedNote,
+            diffTruncatedNote: diffNote,
             extraInstructions: extraInstructions || undefined,
             rulesFromFile,
             inlineFindings: inlineComments,
@@ -41224,6 +41231,40 @@ async function waitUntilSessionReady(session) {
         }
     }
     throw new Error('Session did not become ready within timeout.');
+}
+function globToRegExp(glob) {
+    // '**' crosses directory separators; a lone '*' does not.
+    const escaped = glob
+        .replace(/[.+^$e{}()|[\]\\]/g, '\\$e&')
+        .replace(/\*+/g, m => (m.length > 1 ? '.*' : '[^/]*'))
+        .replace(/\?/g, '[^/]');
+    return new RegExp(`^$e{escaped}$e`);
+}
+function excludeFromDiff(diff, globs) {
+    if (!globs.length)
+        return { text: diff };
+    const regexes = globs.map(globToRegExp);
+    const sections = diff.split(/^(?=diff --git )/m);
+    const kept = [];
+    const excluded = [];
+    for (const section of sections) {
+        const m = section.match(/^diff --git a\/(.+?) b\/(.+)$/m);
+        const path = m?.[2]?.trim();
+        if (path && regexes.some(r => r.test(path))) {
+            excluded.push(path);
+        }
+        else {
+            kept.push(section);
+        }
+    }
+    if (!excluded.length)
+        return { text: diff };
+    info(`Excluded ${excluded.length} generated file(s) from review diff: ${excluded.join(', ')}`);
+    return {
+        text: kept.join(''),
+        note: `Diffs for ${excluded.length} generated/excluded file(s) were omitted from the diff below (exclude_paths): ` +
+            `${excluded.join(', ')}. These files ARE part of the PR — do NOT flag them as missing or unchanged.`,
+    };
 }
 function truncateDiff(diff, maxChars) {
     if (diff.length <= maxChars)
