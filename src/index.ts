@@ -131,6 +131,9 @@ async function run(): Promise<void> {
       headBranch: pr.head.ref,
       diff: diffText,
       diffTruncatedNote: diffNote,
+      baseSha,
+      headSha,
+      checkedOutHead: !isFork,
       extraInstructions: extraInstructions || undefined,
       rulesFromFile,
       inlineFindings: inlineComments,
@@ -141,7 +144,10 @@ async function run(): Promise<void> {
     core.info('Creating Jules review session…');
     const session = await customJules.session({
       prompt,
-      source: { github: `${owner}/${repo}`, baseBranch: pr.base.ref },
+      // Check out the PR head so the VM actually contains the code under
+      // review ("read the surrounding code" is otherwise pre-change source).
+      // Fork branches don't exist in the base repo — fall back to base there.
+      source: { github: `${owner}/${repo}`, baseBranch: isFork ? pr.base.ref : pr.head.ref },
       requireApproval: false,
       autoPr: false,
     });

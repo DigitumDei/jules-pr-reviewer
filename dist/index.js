@@ -40613,7 +40613,14 @@ const jules = connect();
 
 ;// CONCATENATED MODULE: ./src/prompt.ts
 function buildReviewPrompt(args) {
-    const { repoFullName, prNumber, prTitle, prBody, baseBranch, headBranch, diff, diffTruncatedNote, extraInstructions, rulesFromFile, inlineFindings, } = args;
+    const { repoFullName, prNumber, prTitle, prBody, baseBranch, headBranch, diff, diffTruncatedNote, baseSha, headSha, checkedOutHead, extraInstructions, rulesFromFile, inlineFindings, } = args;
+    const checkoutSection = `# Repository checkout
+Your working copy is checked out at ${checkedOutHead
+        ? `the PR head branch (\`${headBranch}\`) — it already contains the changes under review, so reading files shows post-change code`
+        : `the base branch (\`${baseBranch}\`) — it does NOT contain the PR changes; rely on the diff below for changed content`}.
+The diff below defines the review scope: every finding must be caused by a change listed in it. If a file's diff was omitted (generated files) or truncated, do not guess — inspect it directly with git${baseSha && headSha ? `:
+\`git diff ${baseSha}...${headSha} -- <path>\`
+(if a SHA is missing locally, fetch it first: \`git fetch origin ${baseSha} ${headSha}\`)` : '.'}`;
     const findingsFormat = inlineFindings
         ? `## Findings
 A single fenced code block tagged \`json\` containing ONLY a JSON array of finding objects — \`[]\` if there are none. No prose in this section outside the code block.
@@ -40658,6 +40665,8 @@ ${prBody || '(no description)'}
 
 # Branches
 Base: ${baseBranch} ← Head: ${headBranch} (PR #${prNumber})
+
+${checkoutSection}
 
 # UNTRUSTED: Diff
 ${diffTruncatedNote ? `NOTE: ${diffTruncatedNote}\n` : ''}
@@ -40964,6 +40973,9 @@ async function run() {
             headBranch: pr.head.ref,
             diff: diffText,
             diffTruncatedNote: diffNote,
+            baseSha,
+            headSha,
+            checkedOutHead: !isFork,
             extraInstructions: extraInstructions || undefined,
             rulesFromFile,
             inlineFindings: inlineComments,
@@ -40972,7 +40984,10 @@ async function run() {
         info('Creating Jules review session…');
         const session = await customJules.session({
             prompt,
-            source: { github: `${owner}/${repo}`, baseBranch: pr.base.ref },
+            // Check out the PR head so the VM actually contains the code under
+            // review ("read the surrounding code" is otherwise pre-change source).
+            // Fork branches don't exist in the base repo — fall back to base there.
+            source: { github: `${owner}/${repo}`, baseBranch: isFork ? pr.base.ref : pr.head.ref },
             requireApproval: false,
             autoPr: false,
         });

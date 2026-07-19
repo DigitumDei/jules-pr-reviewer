@@ -7,6 +7,10 @@ export interface PromptArgs {
   headBranch: string;
   diff: string;
   diffTruncatedNote?: string;
+  baseSha?: string;
+  headSha?: string;
+  /** True when the VM checkout is at the PR head branch (contains the changes under review). */
+  checkedOutHead?: boolean;
   extraInstructions?: string;
   rulesFromFile?: string;
   /** When true, findings must be emitted as a machine-readable JSON block for inline review comments. */
@@ -16,8 +20,17 @@ export interface PromptArgs {
 export function buildReviewPrompt(args: PromptArgs): string {
   const {
     repoFullName, prNumber, prTitle, prBody, baseBranch, headBranch, diff,
-    diffTruncatedNote, extraInstructions, rulesFromFile, inlineFindings,
+    diffTruncatedNote, baseSha, headSha, checkedOutHead,
+    extraInstructions, rulesFromFile, inlineFindings,
   } = args;
+
+  const checkoutSection = `# Repository checkout
+Your working copy is checked out at ${checkedOutHead
+    ? `the PR head branch (\`${headBranch}\`) — it already contains the changes under review, so reading files shows post-change code`
+    : `the base branch (\`${baseBranch}\`) — it does NOT contain the PR changes; rely on the diff below for changed content`}.
+The diff below defines the review scope: every finding must be caused by a change listed in it. If a file's diff was omitted (generated files) or truncated, do not guess — inspect it directly with git${baseSha && headSha ? `:
+\`git diff ${baseSha}...${headSha} -- <path>\`
+(if a SHA is missing locally, fetch it first: \`git fetch origin ${baseSha} ${headSha}\`)` : '.'}`;
 
   const findingsFormat = inlineFindings
     ? `## Findings
@@ -64,6 +77,8 @@ ${prBody || '(no description)'}
 
 # Branches
 Base: ${baseBranch} ← Head: ${headBranch} (PR #${prNumber})
+
+${checkoutSection}
 
 # UNTRUSTED: Diff
 ${diffTruncatedNote ? `NOTE: ${diffTruncatedNote}\n` : ''}
