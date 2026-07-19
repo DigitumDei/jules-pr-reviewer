@@ -41128,6 +41128,11 @@ async function pollForReview(session, timeoutMs) {
     const deadline = Date.now() + timeoutMs;
     const maxNudges = 2;
     let nudges = 0;
+    // Number of agentMessaged activities that existed when we last nudged. The
+    // latest of those is the agent's *question*, not a review — after a nudge the
+    // state returns to inProgress, so without this floor the next poll would
+    // return the stale question as the completed review.
+    let staleMessages = 0;
     let attempt = 0;
     while (Date.now() < deadline) {
         attempt++;
@@ -41145,6 +41150,16 @@ async function pollForReview(session, timeoutMs) {
                     `See https://jules.google.com/session/${session.id} for what it asked.`);
             }
             nudges++;
+            try {
+                await session.hydrate();
+                let count = 0;
+                for await (const a of session.history()) {
+                    if (a.type === 'agentMessaged')
+                        count++;
+                }
+                staleMessages = Math.max(staleMessages, count);
+            }
+            catch { /* keep the previous floor if history is unavailable */ }
             warning(`Session is awaiting user feedback — sending automated reply (${nudges}/${maxNudges}).`);
             try {
                 await session.send(UNSTICK_MESSAGE);
@@ -41161,16 +41176,19 @@ async function pollForReview(session, timeoutMs) {
         }
         try {
             await session.hydrate();
+            let count = 0;
             let last = '';
             for await (const a of session.history()) {
-                if (a.type === 'agentMessaged')
+                if (a.type === 'agentMessaged') {
+                    count++;
                     last = a.message;
+                }
             }
-            if (last) {
+            if (last && count > staleMessages) {
                 info(`Got agentMessaged on attempt ${attempt}.`);
                 return last;
             }
-            info(`No agentMessaged yet (attempt ${attempt})…`);
+            info(`No new agentMessaged yet (attempt ${attempt}, ${count} stale)…`);
         }
         catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
