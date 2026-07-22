@@ -54,7 +54,7 @@ Group by severity heading (### [BLOCKING], ### [WARN], ### [NIT]). For each find
 - **\`path/to/file.ext\`, line N** (or line range): one-sentence issue, then why it matters, then how to fix.
 Omit any severity section that has zero findings.`;
 
-  return `Review the pull request below with high precision and minimal false positives.
+  return `PR #${prNumber} ${repoFullName}: Review the pull request below with high precision and minimal false positives.
 
 # UNATTENDED EXECUTION
 You are running unattended inside a CI pipeline. No human is watching this session and no one can ever reply to you. NEVER ask questions, request clarification, or pause for user input — doing so hangs the pipeline until it times out. If anything is ambiguous or information seems missing, choose the most reasonable interpretation, state that assumption briefly in the review, and continue. Your final message must always be the complete review in the output format below.
